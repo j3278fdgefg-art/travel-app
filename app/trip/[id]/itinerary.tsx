@@ -1,7 +1,8 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState, useRef, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity,
-  SafeAreaView, Modal, TextInput, Platform,
+  SafeAreaView, Modal, TextInput, Platform, ActivityIndicator,
 } from 'react-native';
 import { useGlobalSearchParams, router } from 'expo-router';
 import dayjs from 'dayjs';
@@ -13,6 +14,7 @@ import { useSettingsStore } from '../../../store/settingsStore';
 import { PageBackground } from '../../../components/PageBackground';
 import { ItineraryItem } from '../../../types';
 import { isGoogleMapsUrl, parseGoogleMapsUrl, getMapQuery } from '../../../lib/mapUtils';
+import { useItemDrag, ghostPosition } from '../../../lib/itemDrag';
 
 const WMO_EMOJI: Record<number, { emoji: string; label: string }> = {
   0: { emoji: '☀️', label: '晴天' },
@@ -245,6 +247,55 @@ function saveFavCatFilter(tripId: string, cat: string) {
 
 
 
+const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
+const fmtDay = (ds: string) => { const d = dayjs(ds); return `${d.format('M/D')}（${WEEKDAYS[d.day()]}）`; };
+const MAX_TRIP_DAYS = 60;
+
+const webDateStyle: any = {
+  height: 46, backgroundColor: Colors.background, borderRadius: 12,
+  paddingLeft: 14, paddingRight: 14, fontSize: 15, color: Colors.text,
+  border: `1px solid ${Colors.border}`, width: '100%',
+  boxSizing: 'border-box', fontFamily: 'inherit', outline: 'none',
+};
+
+// RN ScrollView 在 Web 上對應的真實捲動元素
+function domNode(ref: { current: any }): HTMLElement | null {
+  const c = ref.current;
+  if (!c) return null;
+  if (typeof c.getScrollableNode === 'function') return c.getScrollableNode();
+  return typeof HTMLElement !== 'undefined' && c instanceof HTMLElement ? c : null;
+}
+
+// 拖拉用的標記外框（只在 Web 加上 data-* 屬性，讓拖拉邏輯找得到卡片與日期按鈕）
+const noSelectStyle: any = { WebkitUserSelect: 'none', userSelect: 'none', WebkitTouchCallout: 'none' };
+function DragItem({ id, children }: { id: string; children: ReactNode }) {
+  if (Platform.OS !== 'web') return <>{children}</>;
+  return <div data-drag-item={id} style={noSelectStyle}>{children}</div>;
+}
+function DropDay({ id, children }: { id: string; children: ReactNode }) {
+  if (Platform.OS !== 'web') return <>{children}</>;
+  return <div data-drop-day={id} style={{ display: 'flex' }}>{children}</div>;
+}
+
+const FONT_STACK = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", "PingFang TC", Helvetica, Arial, sans-serif';
+const ghostStyle: any = {
+  position: 'fixed', top: 0, left: 0, zIndex: 9999, pointerEvents: 'none',
+  backgroundColor: Colors.card, borderRadius: 14, padding: '10px 14px', maxWidth: 260,
+  boxShadow: '0 8px 24px rgba(0,0,0,0.22)', border: `2px solid ${Colors.primary}`,
+  fontFamily: FONT_STACK, opacity: 0.96,
+};
+const ghostTitleStyle: any = { fontSize: 15, fontWeight: 600, color: Colors.text, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' };
+const ghostSubStyle: any = { fontSize: 12, fontWeight: 700, color: Colors.primary, marginTop: 4 };
+const dropLineStyle: any = {
+  position: 'fixed', zIndex: 9998, pointerEvents: 'none', display: 'none',
+  alignItems: 'center', height: 24, transform: 'translateY(-50%)', fontFamily: FONT_STACK,
+};
+const dropLinePillStyle: any = {
+  backgroundColor: Colors.primary, color: '#fff', fontSize: 12, fontWeight: 700,
+  padding: '3px 8px', borderRadius: 10, marginRight: 6, flexShrink: 0,
+};
+const dropLineBarStyle: any = { flex: 1, height: 3, borderRadius: 2, backgroundColor: Colors.primary };
+
 const emptyForm = () => ({
   time: '', title: '', location: '', locationUrl: '', address: '', placeId: '', note: '',
   type: '📸',
@@ -252,7 +303,7 @@ const emptyForm = () => ({
 
 export default function ItineraryScreen() {
   const params = useGlobalSearchParams<{ id: string }>();
-  const { currentTrip, days, items, members, fetchDays, fetchItems, fetchTripById, fetchMembers, addItineraryItem, deleteItineraryItem, updateItineraryItem, favorites, fetchFavorites, logActivity } = useTripStore();
+  const { currentTrip, days, items, members, fetchDays, fetchItems, fetchTripById, fetchMembers, addItineraryItem, deleteItineraryItem, updateItineraryItem, moveItineraryItem, changeTripDates, favorites, fetchFavorites, logActivity } = useTripStore();
   const { user } = useAuthStore();
   const { background } = useSettingsStore();
   const id = params.id || currentTrip?.id || '';
@@ -281,6 +332,25 @@ export default function ItineraryScreen() {
   const [addingType, setAddingType] = useState(false);
   const [newTypeInput, setNewTypeInput] = useState('');
   const minInputRef = useRef<any>(null);
+  const isWeb = Platform.OS === 'web';
+  const isOwner = !!user && currentTrip?.owner_id === user.id;
+  const timelineRef = useRef<any>(null);
+  const dayStripRef = useRef<any>(null);
+  const [flashId, setFlashId] = useState<string | null>(null);
+  const [dateModal, setDateModal] = useState(false);
+  const [dateStep, setDateStep] = useState<'edit' | 'confirm'>('edit');
+  const [editStart, setEditStart] = useState('');
+  const [editEnd, setEditEnd] = useState('');
+  const [savingDates, setSavingDates] = useState(false);
+
+  const { drag, ghostRef, lineRef, pointer, justDraggedRef } = useItemDrag({
+    enabled: isWeb,
+    getTimeline: () => domNode(timelineRef),
+    getDayStrip: () => domNode(dayStripRef),
+    getState: () => ({ days, items, selectedDay }),
+    onHoverDay: (idx) => setSelectedDay(idx),
+    onDrop: (itemId, dayId, time) => { moveItem(itemId, dayId, time); },
+  });
 
   useEffect(() => { if (id) { fetchTripById(id); fetchDays(id); fetchItems(id); fetchFavorites(id); fetchMembers(id); } }, [id]);
   useEffect(() => { if (id) setFavCatFilter(loadFavCatFilter(id)); }, [id]);
@@ -316,7 +386,7 @@ export default function ItineraryScreen() {
       list.forEach((d) => { map[d.date] = d; });
       setWeatherMap(map);
     });
-  }, [currentTrip?.destination, currentTrip?.name, days.length]);
+  }, [currentTrip?.destination, currentTrip?.name, days.map((d) => d.date).join(',')]);
 
   useEffect(() => {
     if (!expandedItem) return;
@@ -514,26 +584,130 @@ export default function ItineraryScreen() {
     setTransitItem(null);
   };
 
+  // 拖拉放開：移到指定日期與時間。
+  // 交通時間記在「後一個」行程上，前後順序一變就不再正確，所以相關的交通時間會清掉。
+  const moveItem = async (itemId: string, dayId: string, time: string) => {
+    const it = items.find((i) => i.id === itemId);
+    if (!it || (it.day_id === dayId && it.time === time)) return;
+    const byTime = (a: ItineraryItem, b: ItineraryItem) => a.time.localeCompare(b.time);
+    const oldList = items.filter((i) => i.day_id === it.day_id).sort(byTime);
+    const oi = oldList.findIndex((i) => i.id === it.id);
+    const newList = [...items.filter((i) => i.day_id === dayId && i.id !== it.id), { ...it, day_id: dayId, time }].sort(byTime);
+    const ni = newList.findIndex((i) => i.id === it.id);
+    const sameSlot = it.day_id === dayId
+      && oldList[oi - 1]?.id === newList[ni - 1]?.id
+      && oldList[oi + 1]?.id === newList[ni + 1]?.id;
+    const patch: Record<string, unknown> = { day_id: dayId, time };
+    const clearIds: string[] = [];
+    if (!sameSlot) {
+      if (it.transit_mode || it.transit_min) { patch.transit_mode = null; patch.transit_min = null; }
+      for (const n of [oldList[oi + 1], newList[ni + 1]]) {
+        if (n && n.id !== it.id && (n.transit_mode || n.transit_min) && !clearIds.includes(n.id)) clearIds.push(n.id);
+      }
+    }
+    const targetIdx = days.findIndex((d) => d.id === dayId);
+    if (targetIdx >= 0) setSelectedDay(targetIdx);
+    setFlashId(it.id);
+    setTimeout(() => setFlashId((f) => (f === it.id ? null : f)), 1600);
+    const ok = await moveItineraryItem(it.id, patch, clearIds);
+    if (ok) logActivity(id, myDisplayName, '移動行程項目', `${it.title} → Day ${days[targetIdx]?.day_number ?? ''} ${time}`);
+  };
+
+  // ── 修改旅程日期（只有主辦人）──
+  const dateRangeValid = !!editStart && !!editEnd && editEnd >= editStart;
+  const newDayCount = dateRangeValid ? dayjs(editEnd).diff(dayjs(editStart), 'day') + 1 : 0;
+  const removedDays = dateRangeValid ? days.filter((d) => d.date < editStart || d.date > editEnd) : [];
+  const removedItems = items
+    .filter((i) => removedDays.some((d) => d.id === i.day_id))
+    .sort((a, b) => {
+      const da = days.find((d) => d.id === a.day_id)?.date || '';
+      const db = days.find((d) => d.id === b.day_id)?.date || '';
+      return da.localeCompare(db) || a.time.localeCompare(b.time);
+    });
+  const addedDates: string[] = [];
+  if (dateRangeValid && newDayCount <= MAX_TRIP_DAYS) {
+    for (let d = dayjs(editStart); !d.isAfter(dayjs(editEnd), 'day'); d = d.add(1, 'day')) {
+      const ds = d.format('YYYY-MM-DD');
+      if (!days.some((x) => x.date === ds)) addedDates.push(ds);
+    }
+  }
+
+  const openDateEdit = () => {
+    if (!currentTrip) return;
+    setEditStart(currentTrip.start_date);
+    setEditEnd(currentTrip.end_date);
+    setDateStep('edit');
+    setDateModal(true);
+  };
+
+  const submitDates = async (confirmed: boolean) => {
+    if (!dateRangeValid || !currentTrip || savingDates) return;
+    if (newDayCount > MAX_TRIP_DAYS) { alert(`旅程最長 ${MAX_TRIP_DAYS} 天，請確認日期有沒有選錯`); return; }
+    if (editStart === currentTrip.start_date && editEnd === currentTrip.end_date && !addedDates.length && !removedDays.length) {
+      setDateModal(false);
+      return;
+    }
+    if (removedItems.length && !confirmed) { setDateStep('confirm'); return; }
+    setSavingDates(true);
+    const keepDayId = days[selectedDay]?.id;
+    const oldRange = `${dayjs(currentTrip.start_date).format('M/D')}-${dayjs(currentTrip.end_date).format('M/D')}`;
+    const err = await changeTripDates(id, editStart, editEnd);
+    setSavingDates(false);
+    if (err) {
+      alert('修改失敗：' + err);
+      fetchTripById(id); fetchDays(id); fetchItems(id);
+      return;
+    }
+    const newDays = useTripStore.getState().days;
+    const idx = newDays.findIndex((d) => d.id === keepDayId);
+    setSelectedDay(idx >= 0 ? idx : 0);
+    setDateModal(false);
+    logActivity(id, myDisplayName, '修改旅程日期', `${oldRange} → ${dayjs(editStart).format('M/D')}-${dayjs(editEnd).format('M/D')}`);
+  };
+
+  const dragItem = drag ? items.find((i) => i.id === drag.itemId) : undefined;
+  const dragDay = drag?.dayId ? days.find((d) => d.id === drag.dayId) : undefined;
+  const dragLabel = !drag || drag.mode === 'none' || !dragDay
+    ? '放開就取消'
+    : drag.mode === 'tab'
+      ? `移到 Day ${dragDay.day_number}・${fmtDay(dragDay.date)}，時間 ${drag.time} 不變`
+      : `→ Day ${dragDay.day_number}・${fmtDay(dragDay.date)} ${drag.time}`;
+
   return (
     <SafeAreaView style={styles.container}>
       <PageBackground variant={background} />
 
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.dayScroll} contentContainerStyle={styles.dayScrollContent}>
-        {days.map((day, idx) => {
-          const d = dayjs(day.date);
-          const wd = ['日', '一', '二', '三', '四', '五', '六'][d.day()];
-          const isSelected = idx === selectedDay;
-          return (
-            <TouchableOpacity key={day.id} style={[styles.dayBtn, isSelected && styles.dayBtnSelected]} onPress={() => setSelectedDay(idx)}>
-              <Text style={[styles.dayBtnLabel, isSelected && styles.dayBtnLabelSelected]}>Day {day.day_number}</Text>
-              <Text style={[styles.dayBtnDate, isSelected && styles.dayBtnDateSelected]}>{d.format('M/D')}</Text>
-              <Text style={[styles.dayBtnWeekday, isSelected && styles.dayBtnLabelSelected]}>週{wd}</Text>
-            </TouchableOpacity>
-          );
-        })}
-      </ScrollView>
+      <View style={styles.dayBar}>
+        <ScrollView ref={dayStripRef} horizontal showsHorizontalScrollIndicator={false} style={styles.dayScroll} contentContainerStyle={styles.dayScrollContent}>
+          {days.map((day, idx) => {
+            const d = dayjs(day.date);
+            const wd = WEEKDAYS[d.day()];
+            const isSelected = idx === selectedDay;
+            const isDropTarget = drag?.mode === 'tab' && drag.dayId === day.id;
+            return (
+              <DropDay key={day.id} id={day.id}>
+                <TouchableOpacity style={[styles.dayBtn, isSelected && styles.dayBtnSelected, isDropTarget && styles.dayBtnDrop]} onPress={() => setSelectedDay(idx)}>
+                  <Text style={[styles.dayBtnLabel, isSelected && !isDropTarget && styles.dayBtnLabelSelected]}>Day {day.day_number}</Text>
+                  <Text style={[styles.dayBtnDate, isSelected && !isDropTarget && styles.dayBtnDateSelected]}>{d.format('M/D')}</Text>
+                  <Text style={[styles.dayBtnWeekday, isSelected && !isDropTarget && styles.dayBtnLabelSelected]}>週{wd}</Text>
+                </TouchableOpacity>
+              </DropDay>
+            );
+          })}
+        </ScrollView>
+        {isOwner && (
+          <TouchableOpacity style={styles.editDatesBtn} onPress={openDateEdit} activeOpacity={0.7}>
+            <Text style={styles.editDatesIcon}>📅</Text>
+            <Text style={styles.editDatesText}>改日期</Text>
+          </TouchableOpacity>
+        )}
+      </View>
 
-      <ScrollView style={styles.timeline} contentContainerStyle={{ paddingBottom: 40 }}>
+      <ScrollView ref={timelineRef} style={styles.timeline} contentContainerStyle={{ paddingBottom: drag ? 360 : 40 }}>
+
+        {isWeb && currentDayItems.length > 0 && (
+          <Text style={styles.dragHint}>💡 長按行程卡片，可以拖到其他時間或上方的日期</Text>
+        )}
 
         {currentDayItems.length === 0 ? (
           <View style={styles.emptyDay}>
@@ -549,7 +723,8 @@ export default function ItineraryScreen() {
             const nextColor = next ? emojiColor(typeEmoji(next.type)) : dotColor;
             return (
               <View key={item.id}>
-              <View style={styles.timelineRow}>
+              <DragItem id={item.id}>
+              <View style={[styles.timelineRow, drag?.itemId === item.id && styles.dragSource]}>
                 <View style={styles.timeCol}>
                   <Text style={styles.timeText}>{item.time}</Text>
                 </View>
@@ -558,9 +733,9 @@ export default function ItineraryScreen() {
                   <View style={[styles.dot, { backgroundColor: dotColor }]} />
                   <View style={styles.lineCell}>{next ? <DottedLine color={dotColor} /> : null}</View>
                 </View>
-                <View style={styles.itemCard}>
+                <View style={[styles.itemCard, flashId === item.id && styles.itemCardFlash]}>
                   {/* 收合狀態：只有圖示 + 名稱 */}
-                  <TouchableOpacity style={styles.itemRow} activeOpacity={0.7} onPress={() => setExpandedItem(isOpen ? null : item.id)}>
+                  <TouchableOpacity style={styles.itemRow} activeOpacity={0.7} onPress={() => { if (justDraggedRef.current) return; setExpandedItem(isOpen ? null : item.id); }}>
                     <Text style={styles.itemEmoji}>{typeEmoji(item.type)}</Text>
                     <Text style={[styles.itemTitle, { flex: 1 }]} numberOfLines={isOpen ? undefined : 1}>{item.title}</Text>
                     <Text style={styles.itemChevron}>{isOpen ? '▾' : '▸'}</Text>
@@ -616,6 +791,7 @@ export default function ItineraryScreen() {
                   )}
                 </View>
               </View>
+              </DragItem>
 
               {/* 兩個行程之間的交通時間（中間直線連續） */}
               {next && (
@@ -864,13 +1040,140 @@ export default function ItineraryScreen() {
           </View>
         </View>
       </Modal>
+
+      {/* 修改旅程日期（只有主辦人） */}
+      <Modal visible={dateModal} animationType="fade" transparent onRequestClose={() => setDateModal(false)}>
+        <View style={styles.centerOverlay}>
+          <View style={styles.dateBox}>
+            {dateStep === 'edit' ? (
+              <>
+                <Text style={styles.modalTitle}>修改旅程日期</Text>
+                <Text style={[styles.label, { marginTop: 0 }]}>出發日</Text>
+                {isWeb ? (
+                  <input type="date" value={editStart} onChange={(e: any) => setEditStart(e.target.value)} style={webDateStyle} />
+                ) : (
+                  <TextInput style={styles.input} value={editStart} onChangeText={setEditStart} placeholder="2026-12-11" placeholderTextColor={Colors.textLight} />
+                )}
+                <Text style={styles.label}>回程日</Text>
+                {isWeb ? (
+                  <input type="date" value={editEnd} min={editStart || undefined} onChange={(e: any) => setEditEnd(e.target.value)} style={webDateStyle} />
+                ) : (
+                  <TextInput style={styles.input} value={editEnd} onChangeText={setEditEnd} placeholder="2026-12-14" placeholderTextColor={Colors.textLight} />
+                )}
+
+                {editStart && editEnd && editEnd < editStart ? (
+                  <Text style={[styles.dateRemove, { marginTop: 12 }]}>回程日不能早於出發日</Text>
+                ) : dateRangeValid ? (
+                  <View style={styles.dateSummary}>
+                    <Text style={styles.dateSummaryMain}>共 {newDayCount} 天</Text>
+                    {newDayCount > MAX_TRIP_DAYS ? (
+                      <Text style={styles.dateRemove}>旅程最長 {MAX_TRIP_DAYS} 天，請確認日期有沒有選錯</Text>
+                    ) : (
+                      <>
+                        {addedDates.length > 0 && <Text style={styles.dateAdd}>＋ 新增：{addedDates.map(fmtDay).join('、')}</Text>}
+                        {removedDays.length > 0 && (
+                          <Text style={styles.dateRemove}>
+                            － 移除：{removedDays.map((d) => fmtDay(d.date)).join('、')}
+                            {removedItems.length ? `（裡面有 ${removedItems.length} 個行程）` : ''}
+                          </Text>
+                        )}
+                        {!addedDates.length && !removedDays.length && <Text style={styles.dateNote}>日期沒有變動</Text>}
+                        {(addedDates.length > 0 || removedDays.length > 0) && (
+                          <Text style={styles.dateNote}>其他天排好的行程會留在原本的日期上</Text>
+                        )}
+                      </>
+                    )}
+                  </View>
+                ) : null}
+
+                <View style={styles.modalBtns}>
+                  <TouchableOpacity style={styles.cancelBtn} onPress={() => setDateModal(false)}>
+                    <Text style={styles.cancelText}>取消</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.createBtn, (!dateRangeValid || savingDates) && { opacity: 0.5 }]}
+                    disabled={!dateRangeValid || savingDates}
+                    onPress={() => submitDates(false)}
+                  >
+                    {savingDates ? <ActivityIndicator color="#fff" /> : <Text style={styles.createText}>儲存</Text>}
+                  </TouchableOpacity>
+                </View>
+              </>
+            ) : (
+              <>
+                <Text style={styles.modalTitle}>⚠️ 這些行程會被刪除</Text>
+                <Text style={styles.confirmDesc}>縮短旅程後，下面 {removedItems.length} 個行程會跟著被刪除：</Text>
+                <ScrollView style={styles.confirmList}>
+                  {removedItems.map((i) => {
+                    const d = days.find((x) => x.id === i.day_id);
+                    return (
+                      <Text key={i.id} style={styles.confirmItem}>
+                        • {d ? `${fmtDay(d.date)} ` : ''}{i.time}　{i.title}
+                      </Text>
+                    );
+                  })}
+                </ScrollView>
+                <Text style={styles.confirmHint}>不想刪的話：按「返回」再按「取消」，先把這些行程長按拖到其他天，再來改日期。</Text>
+                <View style={styles.modalBtns}>
+                  <TouchableOpacity style={styles.cancelBtn} onPress={() => setDateStep('edit')} disabled={savingDates}>
+                    <Text style={styles.cancelText}>返回</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={[styles.createBtn, { backgroundColor: Colors.danger }]} disabled={savingDates} onPress={() => submitDates(true)}>
+                    {savingDates ? <ActivityIndicator color="#fff" /> : <Text style={styles.createText}>確定刪除</Text>}
+                  </TouchableOpacity>
+                </View>
+              </>
+            )}
+          </View>
+        </View>
+      </Modal>
+
+      {/* 拖拉中的浮動卡片與放置預覽線 */}
+      {isWeb && drag && dragItem && typeof document !== 'undefined' && createPortal(
+        <>
+          <div ref={lineRef} style={dropLineStyle}>
+            <span style={dropLinePillStyle}>{drag.time}</span>
+            <span style={dropLineBarStyle} />
+          </div>
+          <div
+            ref={ghostRef}
+            style={{
+              ...ghostStyle,
+              transform: `translate(${ghostPosition(pointer.current.x, pointer.current.y).left}px, ${ghostPosition(pointer.current.x, pointer.current.y).top}px)`,
+            }}
+          >
+            <div style={ghostTitleStyle}>{typeEmoji(dragItem.type)} {dragItem.title}</div>
+            <div style={{ ...ghostSubStyle, color: drag.mode === 'none' ? Colors.textSecondary : Colors.primary }}>{dragLabel}</div>
+          </div>
+        </>,
+        document.body,
+      )}
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.background },
-  dayScroll: { maxHeight: 88, backgroundColor: Colors.card, borderBottomWidth: 1, borderBottomColor: Colors.border },
+  dayBar: { flexDirection: 'row', alignItems: 'center', backgroundColor: Colors.card, borderBottomWidth: 1, borderBottomColor: Colors.border },
+  dayScroll: { maxHeight: 88, flex: 1 },
+  dayBtnDrop: { backgroundColor: Colors.accentLight, transform: [{ scale: 1.08 }] },
+  editDatesBtn: { marginRight: 12, marginLeft: 2, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 14, borderWidth: 1.5, borderStyle: 'dashed', borderColor: Colors.border, alignItems: 'center' },
+  editDatesIcon: { fontSize: 16 },
+  editDatesText: { fontSize: 11, color: Colors.textSecondary, fontWeight: '600', marginTop: 2 },
+  dragHint: { fontSize: 11, color: Colors.textLight, textAlign: 'center', marginBottom: 6 },
+  dragSource: { opacity: 0.35 },
+  itemCardFlash: { backgroundColor: '#FFF4DA' },
+  centerOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', justifyContent: 'center', alignItems: 'center', padding: 16 },
+  dateBox: { backgroundColor: Colors.card, borderRadius: 20, padding: 22, width: '100%', maxWidth: 380 },
+  dateSummary: { marginTop: 14, padding: 12, borderRadius: 12, backgroundColor: Colors.background, gap: 4 },
+  dateSummaryMain: { fontSize: 15, fontWeight: '700', color: Colors.text },
+  dateAdd: { fontSize: 13, color: Colors.success, fontWeight: '600', lineHeight: 19 },
+  dateRemove: { fontSize: 13, color: Colors.danger, fontWeight: '600', lineHeight: 19 },
+  dateNote: { fontSize: 12, color: Colors.textSecondary, lineHeight: 18 },
+  confirmDesc: { fontSize: 14, color: Colors.text, marginBottom: 8, lineHeight: 20 },
+  confirmList: { maxHeight: 220, backgroundColor: '#FEF2F2', borderRadius: 12, paddingHorizontal: 12, paddingVertical: 8 },
+  confirmItem: { fontSize: 13, color: Colors.text, paddingVertical: 3, lineHeight: 19 },
+  confirmHint: { fontSize: 12, color: Colors.textSecondary, marginTop: 10, lineHeight: 18 },
   dayScrollContent: { paddingHorizontal: 16, paddingVertical: 12, gap: 8 },
   dayBtn: { paddingHorizontal: 16, paddingVertical: 6, borderRadius: 20, backgroundColor: Colors.background, alignItems: 'center', minWidth: 64 },
   dayBtnSelected: { backgroundColor: Colors.primary },

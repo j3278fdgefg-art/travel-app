@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import dayjs from 'dayjs';
 import { Trip, TripMember, ItineraryDay, ItineraryItem, Booking, Expense, ChecklistItem, Favorite } from '../types';
 import { supabase } from '../lib/supabase';
 
@@ -54,6 +55,8 @@ interface TripStore {
   updateChecklistItem: (id: string, content: string) => Promise<void>;
   deleteItineraryItem: (id: string) => Promise<void>;
   updateItineraryItem: (id: string, data: Partial<ItineraryItem>) => Promise<void>;
+  moveItineraryItem: (id: string, patch: Record<string, unknown>, clearTransitIds: string[]) => Promise<boolean>;
+  changeTripDates: (tripId: string, startDate: string, endDate: string) => Promise<string | null>;
   updateExpense: (id: string, data: Partial<Expense>) => Promise<void>;
   logActivity: (tripId: string, memberName: string, action: string, detail?: string) => Promise<void>;
   fetchActivityLogs: (tripId: string) => Promise<void>;
@@ -319,6 +322,97 @@ export const useTripStore = create<TripStore>((set, get) => ({
     const { error } = await supabase.from('itinerary_items').update(data).eq('id', id);
     if (error) console.error('updateItineraryItem error:', error);
     set((s) => ({ items: s.items.map((i) => (i.id === id ? { ...i, ...data } : i)) }));
+  },
+
+  // 拖拉移動行程：先更新畫面再寫入資料庫，失敗就還原。
+  // clearTransitIds：前後順序改變、交通時間已不正確的行程。
+  moveItineraryItem: async (id, patch, clearTransitIds) => {
+    const prev = get().items;
+    set((s) => ({
+      items: s.items.map((i) => {
+        if (i.id === id) return { ...i, ...patch } as ItineraryItem;
+        if (clearTransitIds.includes(i.id)) return { ...i, transit_mode: undefined, transit_min: undefined };
+        return i;
+      }),
+    }));
+    const { error } = await supabase.from('itinerary_items').update(patch).eq('id', id);
+    if (error) {
+      set({ items: prev });
+      alert('移動失敗：' + error.message);
+      return false;
+    }
+    if (clearTransitIds.length) {
+      const { error: e2 } = await supabase
+        .from('itinerary_items')
+        .update({ transit_mode: null, transit_min: null })
+        .in('id', clearTransitIds);
+      if (e2) console.error('moveItineraryItem clear transit error:', e2);
+    }
+    return true;
+  },
+
+  // 修改旅程日期：行程跟著「日期」走。範圍外的天（連同行程）刪除、缺的日期補上，再依日期重新編號。
+  // 回傳 null 代表成功，否則回傳錯誤訊息。
+  changeTripDates: async (tripId, startDate, endDate) => {
+    const { data: existing, error: e1 } = await supabase
+      .from('itinerary_days')
+      .select('*')
+      .eq('trip_id', tripId);
+    if (e1 || !existing) return e1?.message || '讀取天數失敗';
+
+    const removeDays = existing.filter((d) => d.date < startDate || d.date > endDate);
+    const keepDays = existing.filter((d) => d.date >= startDate && d.date <= endDate);
+    const haveDates = new Set(keepDays.map((d) => d.date));
+    const addDates: string[] = [];
+    for (let d = dayjs(startDate); !d.isAfter(dayjs(endDate), 'day'); d = d.add(1, 'day')) {
+      const ds = d.format('YYYY-MM-DD');
+      if (!haveDates.has(ds)) addDates.push(ds);
+    }
+
+    // 依日期排出最終順序（新加的天先用暫時 id 佔位）
+    const ordered: Array<ItineraryDay & { isNew?: boolean }> = [
+      ...keepDays,
+      ...addDates.map((date) => ({ id: `new:${date}`, trip_id: tripId, date, day_number: 0, isNew: true })),
+    ].sort((a, b) => a.date.localeCompare(b.date) || a.day_number - b.day_number);
+    const numberOf = new Map(ordered.map((d, i) => [d.id, i + 1]));
+
+    const inserted: ItineraryDay[] = [];
+    if (addDates.length) {
+      const { data, error } = await supabase
+        .from('itinerary_days')
+        .insert(ordered.filter((d) => d.isNew).map((d) => ({ trip_id: tripId, date: d.date, day_number: numberOf.get(d.id)! })))
+        .select();
+      if (error) return '新增天數失敗：' + error.message;
+      inserted.push(...(data || []));
+    }
+
+    const removeIds = removeDays.map((d) => d.id);
+    if (removeIds.length) {
+      const { error: e3 } = await supabase.from('itinerary_items').delete().in('day_id', removeIds);
+      if (e3) return '刪除行程失敗：' + e3.message;
+      const { error: e4 } = await supabase.from('itinerary_days').delete().in('id', removeIds);
+      if (e4) return '刪除天數失敗：' + e4.message;
+    }
+
+    const renumber = keepDays.filter((d) => d.day_number !== numberOf.get(d.id));
+    const results = await Promise.all(
+      renumber.map((d) => supabase.from('itinerary_days').update({ day_number: numberOf.get(d.id)! }).eq('id', d.id))
+    );
+    const renumberErr = results.find((r) => r.error)?.error;
+    if (renumberErr) return '重新排列天數失敗：' + renumberErr.message;
+
+    const { error: e5 } = await supabase.from('trips').update({ start_date: startDate, end_date: endDate }).eq('id', tripId);
+    if (e5) return '更新旅程日期失敗：' + e5.message;
+
+    const newDays = [...keepDays.map((d) => ({ ...d, day_number: numberOf.get(d.id)! })), ...inserted]
+      .sort((a, b) => a.day_number - b.day_number);
+    set((s) => ({
+      days: newDays,
+      items: s.items.filter((i) => !removeIds.includes(i.day_id)),
+      currentTrip: s.currentTrip?.id === tripId ? { ...s.currentTrip, start_date: startDate, end_date: endDate } : s.currentTrip,
+      trips: s.trips.map((t) => (t.id === tripId ? { ...t, start_date: startDate, end_date: endDate } : t)),
+    }));
+    return null;
   },
 
   updateExpense: async (id, data) => {
